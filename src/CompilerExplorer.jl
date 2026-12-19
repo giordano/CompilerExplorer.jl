@@ -85,6 +85,115 @@ function _parse_arguments(ARGS)
     return Arguments(format, debuginfo, optimize, verbose, input_file, output_path)
 end
 
+# Codegen parameters for the "llvm-module" and "native" formats.  With kind==1 we get full
+# debug info:
+# <https://github.com/JuliaLang/julia/blob/bf9079afb05829f51e60db888cb29a7c45296ee1/base/reflection.jl#L1393>.
+# Also hide the safepoint on entry.
+function _codegen_params()
+    kwargs = (; debug_info_kind=Cint(1), safepoint_on_entry=false, debug_info_level=Cint(2))
+    # Julia v1.14+ can emit only a line table for the outermost frame, without the scopes
+    # of the inlined frames.  Compiler Explorer follows `inlinedAt` to map inlined code
+    # to the user's source, so ask for the scopes explicitly.
+    if :debug_info_inline_scopes in fieldnames(Base.CodegenParams)
+        kwargs = (; kwargs..., debug_info_inline_scopes=true)
+    end
+    return Base.CodegenParams(; kwargs...)
+end
+
+# Julia v1.14+ stores the index of the statement, and not a source column, in the column of
+# a debug location.  Its backtraces use this index to rebuild the inlined frames from the
+# `Core.DebugInfo` of the code.  Compiler Explorer would use the index as a column of the
+# source line, so the functions below replace it with the source column of the statement
+# when the `Core.DebugInfo` has one (this needs code lowered by JuliaLowering), and remove
+# it when it does not.
+
+# `Core.DebugInfo` of the optimized code of the method, or `nothing` if not available.
+function _debuginfo(@nospecialize(fun), @nospecialize(types))
+    @static if isdefined(Base.StackTraces, :_add_di_frames!) && hasfield(Base.StackTraces.StackFrame, :debuginfo)
+        try
+            src = Base.invokelatest(InteractiveUtils.code_typed, fun, types; optimize=true, debuginfo=:source)[1].first
+            return src.debuginfo
+        catch
+        end
+    end
+    return nothing
+end
+
+# `(line, column)` of all frames of the statement with index `pc`, outermost frame first.
+# The column is not positive when the debug info has no column.  The result is empty when
+# the frames are not available.
+function _statement_frames(debuginfo, pc::Int)
+    locations = Tuple{Int,Int}[]
+    debuginfo === nothing && return locations
+    @static if isdefined(Base.StackTraces, :_add_di_frames!) && hasfield(Base.StackTraces.StackFrame, :debuginfo)
+        try
+            frames = Base.StackTraces.StackFrame[]
+            Base.StackTraces._add_di_frames!(frames, UInt64(0), debuginfo, pc)
+            for frame in frames
+                line, column = @ccall jl_cdi_firstxy(frame.debuginfo::Any, frame.pc::Int32)::NTuple{2,Int32}
+                push!(locations, (Int(line), Int(column)))
+            end
+        catch
+            empty!(locations)
+        end
+    end
+    return locations
+end
+
+const _DILOCATION = r"^(!\d+) = !DILocation\(line: (\d+)(?:, column: (\d+))?(, scope: !\d+(?:, inlinedAt: (!\d+))?\))$"m
+
+function _fix_llvm_columns(ir::AbstractString, debuginfo)
+    # Metadata id => (line, statement index, id of the call site)
+    locations = Dict{String,Tuple{Int,Int,Union{Nothing,String}}}()
+    for m in eachmatch(_DILOCATION, ir)
+        pc = m[3] === nothing ? 0 : parse(Int, m[3])
+        locations[m[1]] = (parse(Int, m[2]), pc, m[5] === nothing ? nothing : String(m[5]))
+    end
+    # Metadata id => source column.  Codegen puts the statement index on the innermost
+    # frame only, so follow `inlinedAt` to give a column to the call sites too.  Different
+    # statements can share a call site: keep its column only if they agree (0 otherwise).
+    columns = Dict{String,Int}()
+    for (id, (_, pc, _)) in locations
+        pc > 0 || continue
+        frames = _statement_frames(debuginfo, pc)
+        i = length(frames)
+        while id !== nothing && haskey(locations, id) && i >= 1
+            line, column = frames[i]
+            if line == locations[id][1] && column > 0
+                columns[id] = get(columns, id, column) == column ? column : 0
+            end
+            id = locations[id][3]
+            i -= 1
+        end
+    end
+    return replace(ir, _DILOCATION => function (location)
+        m = match(_DILOCATION, location)
+        column = get(columns, m[1], 0)
+        return string(m[1], " = !DILocation(line: ", m[2], column > 0 ? ", column: $(column)" : "", m[4])
+    end)
+end
+
+const _LOC_DIRECTIVE = r"^(\s*\.loc\s+\d+\s+(\d+)\s+)(\d+)(.*)$"m
+
+function _fix_asm_columns(asm::AbstractString, debuginfo)
+    return replace(asm, _LOC_DIRECTIVE => function (directive)
+        m = match(_LOC_DIRECTIVE, directive)
+        line = parse(Int, m[2])
+        pc = parse(Int, m[3])
+        column = 0
+        if pc > 0
+            # A `.loc` directive has the location of the innermost frame.
+            frames = _statement_frames(debuginfo, pc)
+            if !isempty(frames) && frames[end][1] == line && frames[end][2] > 0
+                column = frames[end][2]
+            end
+        end
+        # The comment of the directive repeats the location.
+        comment = replace(m[4], Regex(":$(line):$(pc)\\b") => ":$(line):$(column)"; count=1)
+        return string(m[1], column, comment)
+    end)
+end
+
 function _generate_code(m::Module, args::Arguments; verbose_io::IO=stdout)
     # Include user code into module
     Base.include(m, args.input_file)
@@ -142,20 +251,21 @@ function _generate_code(m::Module, args::Arguments; verbose_io::IO=stdout)
                 InteractiveUtils.code_llvm(io, me_fun, me_types; optimize=args.optimize, debuginfo=args.debuginfo)
             elseif args.format == "llvm-module"
                 @static if VERSION >= v"1.11.0-"
-                    # Hide safepoint on entry.  Only in Julia v1.11+ `code_llvm` exposes
-                    # codegen parameters.
-                    InteractiveUtils.code_llvm(io, me_fun, me_types; optimize=args.optimize, debuginfo=:source, raw=true, dump_module=true, params=Base.CodegenParams(; debug_info_kind=Cint(1), safepoint_on_entry=false, debug_info_level=Cint(2)))
+                    # Only in Julia v1.11+ `code_llvm` exposes codegen parameters.
+                    ir = sprint() do buf
+                        InteractiveUtils.code_llvm(buf, me_fun, me_types; optimize=args.optimize, debuginfo=:source, raw=true, dump_module=true, params=_codegen_params())
+                    end
+                    print(io, _fix_llvm_columns(ir, _debuginfo(me_fun, me_types)))
                 else
                     InteractiveUtils.code_llvm(io, me_fun, me_types; optimize=args.optimize, debuginfo=:source, raw=true, dump_module=true)
                 end
             elseif args.format == "native"
                 # In Julia v1.10- `code_native` doesn't expose codegen parameters.
                 @static if VERSION >= v"1.11.0-"
-                    # With kind==1 we get full debug info:
-                    # <https://github.com/JuliaLang/julia/blob/bf9079afb05829f51e60db888cb29a7c45296ee1/base/reflection.jl#L1393>.
-                    # Also hide safepoint on entry.  Codegen parameters only available in
-                    # Julia v1.11+.
-                    InteractiveUtils.code_native(io, me_fun, me_types; debuginfo=args.debuginfo, params=Base.CodegenParams(; debug_info_kind=Cint(1), safepoint_on_entry=false, debug_info_level=Cint(2)))
+                    asm = sprint() do buf
+                        InteractiveUtils.code_native(buf, me_fun, me_types; debuginfo=args.debuginfo, params=_codegen_params())
+                    end
+                    print(io, _fix_asm_columns(asm, _debuginfo(me_fun, me_types)))
                 else
                     InteractiveUtils.code_native(io, me_fun, me_types; debuginfo=args.debuginfo)
                 end
